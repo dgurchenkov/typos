@@ -40,7 +40,13 @@ pub struct ConfigEngine<'s> {
     overrides: Option<crate::config::Config>,
     isolated: bool,
 
-    configs: std::collections::HashMap<std::path::PathBuf, DirConfig>,
+    configs: std::collections::HashMap<std::path::PathBuf, std::sync::Arc<DirConfig>>,
+    /// Directory configs keyed by the directory holding the config file they were loaded from,
+    /// or `None` when no config file applies.
+    configs_by_source:
+        std::collections::HashMap<Option<std::path::PathBuf>, std::sync::Arc<DirConfig>>,
+    /// Whether a directory holds a config file.
+    has_config: std::collections::HashMap<std::path::PathBuf, bool>,
     walk: Intern<crate::config::Walk>,
     tokenizer: Intern<typos::tokens::Tokenizer>,
     dict: Intern<crate::dict::Override<'s, 's, crate::dict::BuiltIn>>,
@@ -53,6 +59,8 @@ impl<'s> ConfigEngine<'s> {
             storage,
             overrides: Default::default(),
             configs: Default::default(),
+            configs_by_source: Default::default(),
+            has_config: Default::default(),
             isolated: false,
             walk: Default::default(),
             tokenizer: Default::default(),
@@ -132,6 +140,30 @@ impl<'s> ConfigEngine<'s> {
         None
     }
 
+    /// Returns the nearest ancestor of `cwd` that holds a config file, as `load_config` finds it.
+    fn find_config_dir(
+        &mut self,
+        cwd: &std::path::Path,
+    ) -> Result<Option<std::path::PathBuf>, anyhow::Error> {
+        if self.isolated {
+            return Ok(None);
+        }
+        for ancestor in cwd.ancestors() {
+            let has_config = match self.has_config.get(ancestor) {
+                Some(has_config) => *has_config,
+                None => {
+                    let has_config = crate::config::Config::from_dir(ancestor)?.is_some();
+                    self.has_config.insert(ancestor.to_owned(), has_config);
+                    has_config
+                }
+            };
+            if has_config {
+                return Ok(Some(ancestor.to_owned()));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn load_config(
         &self,
         cwd: &std::path::Path,
@@ -179,6 +211,15 @@ impl<'s> ConfigEngine<'s> {
             return Ok(());
         }
 
+        // Directories that resolve to the same config file share one `DirConfig`, so passing
+        // many files from different directories builds the engine once per config file.
+        let source = self.find_config_dir(cwd)?;
+        if let Some(dir) = self.configs_by_source.get(&source) {
+            let dir = dir.clone();
+            self.configs.insert(cwd.to_owned(), dir);
+            return Ok(());
+        }
+
         let config = self.load_config(cwd)?;
         let crate::config::Config {
             files,
@@ -222,6 +263,8 @@ impl<'s> ConfigEngine<'s> {
             type_matcher: type_matcher.build()?,
         };
 
+        let dir = std::sync::Arc::new(dir);
+        self.configs_by_source.insert(source, dir.clone());
         self.configs.insert(cwd.to_owned(), dir);
         Ok(())
     }
@@ -556,5 +599,37 @@ mod test {
         assert!(policy.binary);
         let policy = engine.policy(&cwd.join(NEVER_EXIST_TYPE));
         assert!(!policy.binary);
+    }
+
+    #[test]
+    fn test_init_dir_shares_config_per_source() {
+        use assert_fs::prelude::*;
+
+        let root = assert_fs::TempDir::new().unwrap();
+        root.child("_typos.toml")
+            .write_str("[default]\nbinary = true\n")
+            .unwrap();
+        root.child("a/b").create_dir_all().unwrap();
+        root.child("c").create_dir_all().unwrap();
+        root.child("nested/_typos.toml")
+            .write_str("[default]\nbinary = false\n")
+            .unwrap();
+        root.child("nested/d").create_dir_all().unwrap();
+        let root = root.path().canonicalize().unwrap();
+
+        let storage = ConfigStorage::new();
+        let mut engine = ConfigEngine::new(&storage);
+        for dir in ["a/b", "c", "nested", "nested/d"] {
+            engine.init_dir(&root.join(dir)).unwrap();
+        }
+
+        let dir = |path: &str| engine.configs.get(&root.join(path)).unwrap();
+        assert!(std::sync::Arc::ptr_eq(dir("a/b"), dir("c")));
+        assert!(std::sync::Arc::ptr_eq(dir("nested"), dir("nested/d")));
+        assert!(!std::sync::Arc::ptr_eq(dir("c"), dir("nested")));
+        assert_eq!(engine.dict.data.len(), 2 * (1 + dir("c").types.len()));
+
+        assert!(engine.policy(&root.join("c/file")).binary);
+        assert!(!engine.policy(&root.join("nested/d/file")).binary);
     }
 }
